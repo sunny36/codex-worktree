@@ -1,0 +1,197 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+VERSION="0.1.0"
+
+usage() {
+  cat <<'EOF'
+Usage: codex-worktree [OPTIONS] <branch> [-- CODEX_ARGS...]
+
+Create or reuse a Git worktree and launch Codex inside it.
+
+Options:
+  -b, --base REF    Base ref for a new branch
+  -p, --path DIR    Worktree path (default: sibling of the repository)
+  -h, --help        Show this help
+      --version     Show the version
+
+Examples:
+  codex-worktree feat/login
+  codex-worktree --base develop feat/login
+  codex-worktree feat/login -- "Implement the login form"
+EOF
+}
+
+die() {
+  printf 'codex-worktree: %s\n' "$*" >&2
+  exit 1
+}
+
+usage_error() {
+  printf 'codex-worktree: %s\n' "$*" >&2
+  printf "Try 'codex-worktree --help' for more information.\n" >&2
+  exit 2
+}
+
+require_supported_git() {
+  local version_output version major minor
+
+  version_output="$(git --version)" || die "could not determine the Git version"
+  version="${version_output#git version }"
+  if [[ ! "$version" =~ ^([0-9]+)\.([0-9]+) ]]; then
+    die "could not parse Git version from '$version_output'"
+  fi
+
+  major="${BASH_REMATCH[1]}"
+  minor="${BASH_REMATCH[2]}"
+  if (( major < 2 || (major == 2 && minor < 36) )); then
+    die "Git 2.36 or newer is required (found $version)"
+  fi
+}
+
+find_worktree_for_branch() {
+  local root="$1"
+  local branch="$2"
+  local line path=""
+
+  while IFS= read -r -d '' line; do
+    case "$line" in
+      "worktree "*) path="${line#worktree }" ;;
+      "branch refs/heads/$branch")
+        printf '%s\n' "$path"
+        return 0
+        ;;
+    esac
+  done < <(git -C "$root" worktree list --porcelain -z)
+
+  return 1
+}
+
+is_registered_worktree() {
+  local root="$1"
+  local candidate="$2"
+  local line
+
+  while IFS= read -r -d '' line; do
+    if [[ "$line" == "worktree $candidate" ]]; then
+      return 0
+    fi
+  done < <(git -C "$root" worktree list --porcelain -z)
+
+  return 1
+}
+
+resolve_base() {
+  local root="$1"
+  local requested="$2"
+  local remote_head
+
+  if [[ -n "$requested" ]]; then
+    git -C "$root" rev-parse --verify --quiet "${requested}^{commit}" >/dev/null ||
+      die "base ref '$requested' does not resolve to a commit"
+    printf '%s\n' "$requested"
+    return
+  fi
+
+  remote_head="$(git -C "$root" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || true)"
+  if [[ -n "$remote_head" ]] && git -C "$root" rev-parse --verify --quiet "${remote_head}^{commit}" >/dev/null; then
+    printf '%s\n' "$remote_head"
+  elif git -C "$root" show-ref --verify --quiet refs/heads/main; then
+    printf '%s\n' main
+  elif git -C "$root" show-ref --verify --quiet refs/heads/master; then
+    printf '%s\n' master
+  elif git -C "$root" rev-parse --verify --quiet "HEAD^{commit}" >/dev/null; then
+    printf '%s\n' HEAD
+  else
+    die "repository has no commit to use as a branch base"
+  fi
+}
+
+base=""
+requested_path=""
+branch=""
+
+while (( $# > 0 )); do
+  case "$1" in
+    -b|--base)
+      (( $# >= 2 )) || usage_error "$1 requires a ref"
+      base="$2"
+      shift 2
+      ;;
+    -p|--path)
+      (( $# >= 2 )) || usage_error "$1 requires a directory"
+      requested_path="$2"
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --version)
+      printf 'codex-worktree %s\n' "$VERSION"
+      exit 0
+      ;;
+    --)
+      shift
+      break
+      ;;
+    -*) usage_error "unknown option '$1'" ;;
+    *)
+      if [[ -n "$branch" ]]; then
+        usage_error "unexpected argument '$1' (put Codex arguments after --)"
+      fi
+      branch="$1"
+      shift
+      ;;
+  esac
+done
+
+[[ -n "$branch" ]] || {
+  usage >&2
+  exit 2
+}
+
+command -v git >/dev/null 2>&1 || die "git is required"
+command -v codex >/dev/null 2>&1 || die "codex is required and must be on PATH"
+require_supported_git
+
+git check-ref-format --branch "$branch" >/dev/null 2>&1 || die "invalid branch name '$branch'"
+
+root="$(git rev-parse --show-toplevel 2>/dev/null)" || die "run this command inside a Git repository"
+
+if existing_path="$(find_worktree_for_branch "$root" "$branch")"; then
+  worktree="$existing_path"
+  if [[ -n "$requested_path" && "$requested_path" != "$worktree" ]]; then
+    printf 'codex-worktree: branch %s is already checked out at %s; reusing it\n' "$branch" "$worktree" >&2
+  fi
+else
+  if [[ -n "$requested_path" ]]; then
+    case "$requested_path" in
+      /*) worktree="$requested_path" ;;
+      *) worktree="$PWD/$requested_path" ;;
+    esac
+  else
+    repo="$(basename "$root")"
+    slug="${branch//\//-}"
+    worktree="$(dirname "$root")/${repo}-${slug}"
+  fi
+
+  if [[ -e "$worktree" || -L "$worktree" ]]; then
+    if is_registered_worktree "$root" "$worktree"; then
+      die "path '$worktree' is already registered to another worktree"
+    fi
+    die "path '$worktree' already exists and is not a registered worktree"
+  fi
+
+  if git -C "$root" show-ref --verify --quiet "refs/heads/$branch"; then
+    git -C "$root" worktree add "$worktree" "$branch"
+  elif git -C "$root" show-ref --verify --quiet "refs/remotes/origin/$branch"; then
+    git -C "$root" worktree add --track -b "$branch" "$worktree" "origin/$branch"
+  else
+    start_ref="$(resolve_base "$root" "$base")"
+    git -C "$root" worktree add -b "$branch" "$worktree" "$start_ref"
+  fi
+fi
+
+exec codex -C "$worktree" "$@"
